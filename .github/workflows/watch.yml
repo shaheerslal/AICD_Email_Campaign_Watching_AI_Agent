@@ -37,4 +37,5 @@ jobs:
           EXCEL_SITE: ${{ secrets.EXCEL_SITE }}
           EXCEL_PATH: ${{ secrets.EXCEL_PATH }}
           EXCEL_TABLE: Replies
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
           LOOKBACK_DAYS: "3"

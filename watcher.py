@@ -4,8 +4,9 @@ Every run:
   1. signs in to each campaign Gmail mailbox (read-only),
   2. finds replies to our campaign emails only (same thread as an email we sent with a campaign subject), so warm-up
      emails and anything else in the inbox are ignored,
-  3. sorts each reply: Needs a reply / Stop or not interested / Out of office / Bounced,
-  4. adds the new ones as lines in the replies Excel (Microsoft Graph), skipping ones already there.
+  3. keeps only real replies: "stop", "no", not interested, wrong person, out of office and bounces are left out,
+  4. adds the new ones as lines in the replies Excel (Microsoft Graph), skipping ones already there,
+  5. posts each new reply to a Teams group chat or channel (Teams "Workflows" webhook), if TEAMS_WEBHOOK_URL is set.
 
 Standard library only. Prints counts only, never names, addresses or reply text (the run history of a public repository
 can be read by anyone). All keys come from environment variables (GitHub secrets), never from this file. Until every key
@@ -21,6 +22,7 @@ Environment:
   EXCEL_PATH                     path of the Excel inside that library, e.g. "Marketing/Replies.xlsx"
   EXCEL_TABLE                    table name inside the Excel (default "Replies")
   LOOKBACK_DAYS                  how far back to look each run (default 3; already-logged replies are skipped)
+  TEAMS_WEBHOOK_URL              optional: Teams Workflows webhook ("Send webhook alerts to a chat/channel")
   OUTPUT                         "excel" (default) or "csv:<path>" for a local test run
 """
 import base64
@@ -46,11 +48,16 @@ CAMPAIGN_SUBJECTS = [
     ("Partner", r"your clients' rentals this tax season"),
 ]
 COLUMNS = ["Received (Texas time)", "Mailbox", "From name", "From email", "Landlord or partner", "Subject", "Reply",
-           "Type", "Who follows up", "Next step", "Status", "Gmail message id"]
+           "Who follows up", "Next step", "Status", "Gmail message id"]
+REAL = "Needs a reply"       # the only kind that is logged and posted to Teams
 STOP_WORDS = re.compile(r"\b(stop|unsubscribe|remove me|take me off|not interested|no thanks|no thank you|"
                         r"do not (email|contact)|don't (email|contact))\b", re.I)
 OOO_WORDS = re.compile(r"\b(out of (the )?office|automatic reply|auto(matic)?[- ]?reply|on vacation|away from (my|the) "
                        r"(desk|office)|limited access to email)\b", re.I)
+NOT_LEAD = re.compile(r"\b(wrong (person|email|address|number)|not me|no longer (own|have|live)|(sold|don't own|do not own) "
+                      r"(the|that|this|those|these|my) (house|home|homes|property|properties)|deceased|passed away|"
+                      r"retired)\b", re.I)
+JUST_NO = re.compile(r"^\s*(no|nope|n|no\.|not now|not interested|pass|no thanks?( you)?)[\s.!]*$", re.I)
 TEXAS = dt.timezone(dt.timedelta(hours=-6))       # CST; display only
 
 
@@ -151,9 +158,11 @@ def sort_reply(msg, from_email, text):
     if (auto and auto != "no") or header(msg, "X-Autoreply") or header(msg, "X-Autorespond") or OOO_WORDS.search(subj) \
             or OOO_WORDS.search(text[:300]):
         return "Out of office"
-    if STOP_WORDS.search(text[:400]):
+    if JUST_NO.match(text) or STOP_WORDS.search(text[:400]):
         return "Stop or not interested"
-    return "Needs a reply"
+    if NOT_LEAD.search(text[:400]):
+        return "Not a lead"
+    return REAL
 
 
 def replies_in(name, lookback_days):
@@ -256,6 +265,35 @@ def excel_add(token, rows):
         http("POST", f"{excel_base(token)}/rows/add", {"values": values}, headers=auth)
 
 
+# ---------- Teams ----------
+def teams_notify(rows):
+    url = os.environ.get("TEAMS_WEBHOOK_URL", "")
+    if not url or not rows:
+        return
+    sent = 0
+    for r in rows:
+        card = {"type": "AdaptiveCard", "version": "1.4", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "body": [
+                    {"type": "TextBlock", "size": "Medium", "weight": "Bolder", "wrap": True,
+                     "text": f"New reply from a {r['Landlord or partner'].lower()}"},
+                    {"type": "FactSet", "facts": [
+                        {"title": "From", "value": f"{r['From name']} ({r['From email']})".strip()},
+                        {"title": "To mailbox", "value": r["Mailbox"]},
+                        {"title": "Received", "value": r["Received (Texas time)"] + " Texas time"}]},
+                    {"type": "TextBlock", "wrap": True, "text": (r["Reply"][:500] or "(no text)")},
+                    {"type": "TextBlock", "wrap": True, "isSubtle": True, "size": "Small",
+                     "text": "Logged in AICD_Email_Campaign_Replies.xlsx (Marketing folder). Answer from the mailbox it "
+                             "came to."}]}
+        msg = {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive",
+                                                   "content": card}]}
+        try:
+            http("POST", url, msg)
+            sent += 1
+        except Exception as e:                 # Teams failing must not undo the Excel lines
+            print(f"teams: a message could not be posted ({e})")
+    print(f"teams: {sent} message(s) posted")
+
+
 # ---------- local test output ----------
 def csv_logged_ids(path):
     if not os.path.exists(path):
@@ -297,6 +335,13 @@ def main():
         except Exception as e:                      # one mailbox failing must not stop the others
             failed += 1
             print(f"mailbox {n}: could not be read ({e})")
+    skipped = {}
+    for r in rows:
+        if r["Type"] != REAL:
+            skipped[r["Type"]] = skipped.get(r["Type"], 0) + 1
+    rows = [r for r in rows if r["Type"] == REAL]
+    if skipped:
+        print(f"left out (not real replies): {skipped}")
     if output.startswith("csv:"):
         path = output[4:]
         logged = csv_logged_ids(path)
@@ -309,10 +354,8 @@ def main():
         new = [r for r in rows if r["Gmail message id"] not in logged]
         if new:
             excel_add(token, sorted(new, key=lambda r: r["Received (Texas time)"]))
-    counts = {}
-    for r in new:
-        counts[r["Type"]] = counts.get(r["Type"], 0) + 1
-    print(f"new lines added: {len(new)} {counts if counts else ''}".rstrip())
+    print(f"new lines added: {len(new)}")
+    teams_notify(new)
     if failed == len(names):
         sys.exit("no mailbox could be read")
 
