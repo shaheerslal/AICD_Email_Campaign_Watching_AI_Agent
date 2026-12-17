@@ -201,6 +201,16 @@ def replies_in(name, lookback_days):
     return found
 
 
+def as_text(v):
+    """Cells come from outside senders: never let Excel read one as a formula."""
+    v = "" if v is None else str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+def as_row(r):
+    return [as_text(r[c]) for c in COLUMNS]
+
+
 # ---------- Excel on OneDrive (Microsoft Graph) ----------
 def graph_token():
     r = http("POST", f"https://login.microsoftonline.com/{os.environ['MS_TENANT_ID']}/oauth2/v2.0/token", {
@@ -236,7 +246,7 @@ def excel_logged_ids(token):
 
 def excel_add(token, rows):
     auth = {"Authorization": f"Bearer {token}"}
-    values = [[r[c] for c in COLUMNS] for r in rows]
+    values = [as_row(r) for r in rows]
     # a new table starts with one empty line: fill that line first instead of leaving it blank above the replies
     existing = http("GET", f"{excel_base(token)}/rows?$top=2", headers=auth).get("value", [])
     if len(existing) == 1 and not any(str(v).strip() for v in existing[0]["values"][0]):
@@ -257,10 +267,10 @@ def csv_logged_ids(path):
 def csv_add(path, rows):
     new = not os.path.exists(path)
     with open(path, "a", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=COLUMNS)
+        w = csv.writer(f)
         if new:
-            w.writeheader()
-        w.writerows(rows)
+            w.writerow(COLUMNS)
+        w.writerows(as_row(r) for r in rows)
 
 
 def main():
