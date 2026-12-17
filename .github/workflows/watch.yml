@@ -1,0 +1,40 @@
+name: Watch campaign replies
+
+# Every 30 minutes, every day (GitHub may start a scheduled run a few minutes late when it is busy).
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: watch-replies
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the campaign mailboxes and add new replies to the Excel
+        run: python3 watcher.py
+        env:
+          MAILBOXES: sales,asad
+          GMAIL_SALES_ADDRESS: ${{ secrets.GMAIL_SALES_ADDRESS }}
+          GMAIL_SALES_CLIENT_ID: ${{ secrets.GMAIL_SALES_CLIENT_ID }}
+          GMAIL_SALES_CLIENT_SECRET: ${{ secrets.GMAIL_SALES_CLIENT_SECRET }}
+          GMAIL_SALES_REFRESH_TOKEN: ${{ secrets.GMAIL_SALES_REFRESH_TOKEN }}
+          GMAIL_ASAD_ADDRESS: ${{ secrets.GMAIL_ASAD_ADDRESS }}
+          GMAIL_ASAD_CLIENT_ID: ${{ secrets.GMAIL_ASAD_CLIENT_ID }}
+          GMAIL_ASAD_CLIENT_SECRET: ${{ secrets.GMAIL_ASAD_CLIENT_SECRET }}
+          GMAIL_ASAD_REFRESH_TOKEN: ${{ secrets.GMAIL_ASAD_REFRESH_TOKEN }}
+          MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+          MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
+          EXCEL_SITE: ${{ secrets.EXCEL_SITE }}
+          EXCEL_PATH: ${{ secrets.EXCEL_PATH }}
+          EXCEL_TABLE: Replies
+          LOOKBACK_DAYS: "3"

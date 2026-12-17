@@ -1,0 +1,6 @@
+# local only: the one-time sign-in helper (has this PC's paths), test output, keys
+connect_gmail.py
+*.csv
+*.xlsx
+.env
+__pycache__/
