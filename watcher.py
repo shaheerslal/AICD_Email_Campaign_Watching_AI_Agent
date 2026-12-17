@@ -116,6 +116,15 @@ def campaign_kind(subject):
     return None
 
 
+def campaign_kind_in(subject):
+    """Some mail servers rewrite a reply's subject ("***Spam*** ...", "[EXTERNAL] ...", "Automatic reply: ...") and
+    Gmail then files the reply in a new thread without our email: look for a campaign subject inside it."""
+    for kind, pat in CAMPAIGN_SUBJECTS:
+        if re.search(pat, subject or "", flags=re.I):
+            return kind
+    return None
+
+
 def plain_text(payload):
     """The text/plain part of a message (falls back to stripped HTML)."""
     def walk(p):
@@ -182,6 +191,10 @@ def replies_in(name, lookback_days):
                 for tm in th.get("messages", []):
                     if "SENT" in tm.get("labelIds", []) and parseaddr(header(tm, "From"))[1].lower() == me:
                         kind = kind or campaign_kind(header(tm, "Subject"))
+                if not kind:                 # a reply whose subject the sender's server rewrote (new thread)
+                    for tm in th.get("messages", []):
+                        if parseaddr(header(tm, "From"))[1].lower() != me:
+                            kind = kind or campaign_kind_in(header(tm, "Subject"))
                 seen_threads[tid] = kind
             kind = seen_threads[tid]
             if not kind:
