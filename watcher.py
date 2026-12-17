@@ -116,13 +116,33 @@ def campaign_kind(subject):
     return None
 
 
+TAG_PREFIX = re.compile(r"^\s*(re|fw|fwd|aw|automatic reply|auto[- ]?reply|autoreply|out of office|undeliverable|"
+                        r"\*{1,3}\s*spam\s*\*{1,3}|\[(spam|external|ext|caution|suspicious)\]|external|caution)\s*:?\s*",
+                        re.I)
+
+
 def campaign_kind_in(subject):
     """Some mail servers rewrite a reply's subject ("***Spam*** ...", "[EXTERNAL] ...", "Automatic reply: ...") and
-    Gmail then files the reply in a new thread without our email: look for a campaign subject inside it."""
-    for kind, pat in CAMPAIGN_SUBJECTS:
-        if re.search(pat, subject or "", flags=re.I):
-            return kind
-    return None
+    Gmail then files the reply in a new thread without our email: strip those known tags, then match exactly."""
+    s = (subject or "")[:300]
+    for _ in range(6):
+        t = TAG_PREFIX.sub("", s, count=1)
+        if t == s:
+            break
+        s = t
+    return campaign_kind(s)
+
+
+def we_emailed(token, address):
+    """True only if one of our campaign emails went to this address (keeps strangers from posing as replies)."""
+    if not re.fullmatch(r"[^\s\"'@()<>]+@[^\s\"'@()<>]+", address or ""):
+        return False
+    sent = gmail(token, "messages", q=f'in:sent to:"{address}" newer_than:120d', maxResults=20).get("messages", [])
+    for m in sent:
+        msg = gmail(token, f"messages/{m['id']}", format="metadata", metadataHeaders=["Subject"])
+        if campaign_kind(header(msg, "Subject")):
+            return True
+    return False
 
 
 def plain_text(payload):
@@ -193,8 +213,11 @@ def replies_in(name, lookback_days):
                         kind = kind or campaign_kind(header(tm, "Subject"))
                 if not kind:                 # a reply whose subject the sender's server rewrote (new thread)
                     for tm in th.get("messages", []):
-                        if parseaddr(header(tm, "From"))[1].lower() != me:
-                            kind = kind or campaign_kind_in(header(tm, "Subject"))
+                        sender = parseaddr(header(tm, "From"))[1].lower()
+                        if sender != me and not kind:
+                            k = campaign_kind_in(header(tm, "Subject"))
+                            if k and we_emailed(token, sender):
+                                kind = k
                 seen_threads[tid] = kind
             kind = seen_threads[tid]
             if not kind:
