@@ -266,6 +266,14 @@ def excel_add(token, rows):
 
 
 # ---------- Teams ----------
+def plain_line(label, value, subtle=False):
+    """Outside text (sender, reply) goes in TextRuns, which Teams shows literally: no markdown, no disguised links."""
+    value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value or ""))
+    inlines = ([{"type": "TextRun", "text": label, "weight": "Bolder"}] if label else []) + \
+              [{"type": "TextRun", "text": value, "isSubtle": subtle}]
+    return {"type": "RichTextBlock", "inlines": inlines}
+
+
 def teams_notify(rows):
     url = os.environ.get("TEAMS_WEBHOOK_URL", "")
     if not url or not rows:
@@ -275,12 +283,12 @@ def teams_notify(rows):
         card = {"type": "AdaptiveCard", "version": "1.4", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
                 "body": [
                     {"type": "TextBlock", "size": "Medium", "weight": "Bolder", "wrap": True,
-                     "text": f"New reply from a {r['Landlord or partner'].lower()}"},
-                    {"type": "FactSet", "facts": [
-                        {"title": "From", "value": f"{r['From name']} ({r['From email']})".strip()},
-                        {"title": "To mailbox", "value": r["Mailbox"]},
-                        {"title": "Received", "value": r["Received (Texas time)"] + " Texas time"}]},
-                    {"type": "TextBlock", "wrap": True, "text": (r["Reply"][:500] or "(no text)")},
+                     "text": "New reply from a landlord" if r["Landlord or partner"] == "Landlord"
+                     else "New reply from a referral partner"},
+                    plain_line("From: ", f"{r['From name']} <{r['From email']}>"),
+                    plain_line("To mailbox: ", r["Mailbox"]),
+                    plain_line("Received: ", r["Received (Texas time)"] + " Texas time"),
+                    plain_line("", r["Reply"][:500] or "(no text)"),
                     {"type": "TextBlock", "wrap": True, "isSubtle": True, "size": "Small",
                      "text": "Logged in AICD_Email_Campaign_Replies.xlsx (Marketing folder). Answer from the mailbox it "
                              "came to."}]}
