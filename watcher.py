@@ -1,33 +1,35 @@
-"""Email campaign reply watcher (runs on GitHub Actions every 30 minutes).
+"""Email campaign reply watcher.
+
+Two ways it runs (company rule, 17 Dec 2026: no automation or cloud connection to the shared OneDrive/SharePoint):
+  - GitHub Actions, every 30 minutes (OUTPUT=teams): posts each new real reply to the Teams group chat. Remembers which
+    replies it already posted in a small file of scrambled (hashed) message ids, kept in the GitHub Actions cache.
+  - The marketing PC, every 30 minutes while it is on (OUTPUT=xlsx:<path>): adds each new real reply as a line in the
+    replies Excel on that PC. Someone copies that Excel to the shared drive by hand.
 
 Every run:
   1. signs in to each campaign Gmail mailbox (read-only),
-  2. finds replies to our campaign emails only (same thread as an email we sent with a campaign subject), so warm-up
-     emails and anything else in the inbox are ignored,
+  2. finds replies to our campaign emails only (same thread as an email we sent with a campaign subject, or a reply
+     whose subject the sender's mail server tagged, from someone we emailed), so warm-up mail and the rest are ignored,
   3. keeps only real replies: "stop", "no", not interested, wrong person, out of office and bounces are left out,
-  4. adds the new ones as lines in the replies Excel (Microsoft Graph), skipping ones already there,
-  5. posts each new reply to a Teams group chat or channel (Teams "Workflows" webhook), if TEAMS_WEBHOOK_URL is set.
+  4. Teams (GitHub) or Excel (PC) for the new ones, skipping ones already done.
 
-Standard library only. Prints counts only, never names, addresses or reply text (the run history of a public repository
-can be read by anyone). All keys come from environment variables (GitHub secrets), never from this file. Until every key
-is in place, a run just reports what is missing and ends without failing.
+Standard library only (the PC's Excel mode also needs openpyxl). Prints counts only, never names, addresses or reply
+text (the run history of a public repository can be read by anyone). Keys come from environment variables (GitHub
+secrets, or the PC's .env), never from this file. Until every key is in place, a run reports what is missing and ends.
 
 Environment:
   MAILBOXES                      e.g. "sales,asad" (names used below)
   GMAIL_<NAME>_ADDRESS           the mailbox address (shown in the Excel's Mailbox column)
   GMAIL_<NAME>_CLIENT_ID / GMAIL_<NAME>_CLIENT_SECRET / GMAIL_<NAME>_REFRESH_TOKEN
-  MS_TENANT_ID / MS_CLIENT_ID / MS_CLIENT_SECRET   Microsoft app (Graph, application permission)
-  EXCEL_SITE                     SharePoint site of the Excel, e.g. "contoso.sharepoint.com:/sites/Marketing"
-                                 (or EXCEL_OWNER = a user principal name, for a personal OneDrive)
-  EXCEL_PATH                     path of the Excel inside that library, e.g. "Marketing/Replies.xlsx"
-  EXCEL_TABLE                    table name inside the Excel (default "Replies")
-  LOOKBACK_DAYS                  how far back to look each run (default 3; already-logged replies are skipped)
-  TEAMS_WEBHOOK_URL              optional: Teams Workflows webhook ("Send webhook alerts to a chat/channel")
-  OUTPUT                         "excel" (default) or "csv:<path>" for a local test run
+  LOOKBACK_DAYS                  how far back to look each run (default 3; replies already done are skipped)
+  OUTPUT                         "teams" (GitHub), "xlsx:<path>" (the PC's Excel) or "csv:<path>" (a local test)
+  TEAMS_WEBHOOK_URL              teams mode: Teams Workflows webhook ("Send webhook alerts to a chat")
+  SEEN_FILE                      teams mode: file of hashed ids already posted (default state/seen.txt)
 """
 import base64
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -256,49 +258,51 @@ def as_row(r):
     return [as_text(r[c]) for c in COLUMNS]
 
 
-# ---------- Excel on OneDrive (Microsoft Graph) ----------
-def graph_token():
-    r = http("POST", f"https://login.microsoftonline.com/{os.environ['MS_TENANT_ID']}/oauth2/v2.0/token", {
-        "client_id": os.environ["MS_CLIENT_ID"], "client_secret": os.environ["MS_CLIENT_SECRET"],
-        "scope": "https://graph.microsoft.com/.default", "grant_type": "client_credentials"}, form=True)
-    return r["access_token"]
+# ---------- what the GitHub run already posted (hashed ids only: nothing readable about the sender) ----------
+def hashed(msg_id):
+    return hashlib.sha256(f"aicd-replies:{msg_id}".encode()).hexdigest()[:32]
 
 
-_BASE = {}
+def seen_load(path):
+    if not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as f:
+        return {ln.strip() for ln in f if ln.strip()}
 
 
-def excel_base(token):
-    if "url" not in _BASE:
-        g = "https://graph.microsoft.com/v1.0"
-        if os.environ.get("EXCEL_SITE"):
-            site = http("GET", f"{g}/sites/{os.environ['EXCEL_SITE']}?$select=id",
-                        headers={"Authorization": f"Bearer {token}"})["id"]
-            drive = f"{g}/sites/{site}/drive"
-        else:
-            drive = f"{g}/users/{urllib.parse.quote(os.environ['EXCEL_OWNER'])}/drive"
-        path = urllib.parse.quote(os.environ["EXCEL_PATH"].strip("/"))
-        table = urllib.parse.quote(os.environ.get("EXCEL_TABLE", "Replies"))
-        _BASE["url"] = f"{drive}/root:/{path}:/workbook/tables/{table}"
-    return _BASE["url"]
+def seen_save(path, ids):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(sorted(ids)) + "\n")
 
 
-def excel_logged_ids(token):
-    col = urllib.parse.quote("Gmail message id")
-    r = http("GET", f"{excel_base(token)}/columns/{col}?$select=values",
-             headers={"Authorization": f"Bearer {token}"})
-    return {str(v[0]) for v in r.get("values", [])[1:] if v and v[0]}
+# ---------- the replies Excel on the marketing PC (openpyxl) ----------
+def xlsx_logged_ids(path):
+    from openpyxl import load_workbook
+    ws = load_workbook(path, read_only=True)["Replies"]
+    col = COLUMNS.index("Gmail message id")
+    return {str(r[col]) for r in ws.iter_rows(min_row=2, values_only=True) if r and r[col]}
 
 
-def excel_add(token, rows):
-    auth = {"Authorization": f"Bearer {token}"}
-    values = [as_row(r) for r in rows]
-    # a new table starts with one empty line: fill that line first instead of leaving it blank above the replies
-    existing = http("GET", f"{excel_base(token)}/rows?$top=2", headers=auth).get("value", [])
-    if len(existing) == 1 and not any(str(v).strip() for v in existing[0]["values"][0]):
-        http("PATCH", f"{excel_base(token)}/rows/itemAt(index=0)", {"values": [values[0]]}, headers=auth)
-        values = values[1:]
-    if values:
-        http("POST", f"{excel_base(token)}/rows/add", {"values": values}, headers=auth)
+def xlsx_add(path, rows):
+    """Adds lines to the "Replies" table (fills its empty first line first) and stretches the table over them."""
+    from openpyxl import load_workbook
+    from openpyxl.styles import Alignment
+    wb = load_workbook(path)
+    ws = wb["Replies"]
+    table = ws.tables["Replies"]
+    first, last = table.ref.split(":")
+    last_col = re.match(r"[A-Z]+", last).group(0)
+    end = int(re.search(r"\d+", last).group(0))
+    nxt = 2 if end == 2 and not any(ws.cell(row=2, column=c).value for c in range(1, len(COLUMNS) + 1)) else end + 1
+    wrap = COLUMNS.index("Reply") + 1
+    for r in rows:
+        for c, v in enumerate(as_row(r), 1):
+            ws.cell(row=nxt, column=c, value=v)
+        ws.cell(row=nxt, column=wrap).alignment = Alignment(wrap_text=True, vertical="top")
+        nxt += 1
+    table.ref = f"{first}:{last_col}{max(nxt - 1, 2)}"
+    wb.save(path)
 
 
 # ---------- Teams ----------
@@ -311,10 +315,11 @@ def plain_line(label, value, subtle=False):
 
 
 def teams_notify(rows):
+    """Posts one card per reply; returns the replies that were posted (a failed one is tried again next run)."""
     url = os.environ.get("TEAMS_WEBHOOK_URL", "")
     if not url or not rows:
-        return
-    sent = 0
+        return []
+    sent = []
     for r in rows:
         card = {"type": "AdaptiveCard", "version": "1.4", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
                 "body": [
@@ -326,16 +331,17 @@ def teams_notify(rows):
                     plain_line("Received: ", r["Received (Texas time)"] + " Texas time"),
                     plain_line("", r["Reply"][:500] or "(no text)"),
                     {"type": "TextBlock", "wrap": True, "isSubtle": True, "size": "Small",
-                     "text": "Logged in AICD_Email_Campaign_Replies.xlsx (Marketing folder). Answer from the mailbox it "
-                             "came to."}]}
+                     "text": "Answer from the mailbox it came to. It also goes into the replies Excel on the "
+                             "marketing PC at its next check."}]}
         msg = {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive",
                                                    "content": card}]}
         try:
             http("POST", url, msg)
-            sent += 1
-        except Exception as e:                 # Teams failing must not undo the Excel lines
+            sent.append(r)
+        except Exception as e:
             print(f"teams: a message could not be posted ({e})")
-    print(f"teams: {sent} message(s) posted")
+    print(f"teams: {len(sent)} message(s) posted")
+    return sent
 
 
 # ---------- local test output ----------
@@ -357,15 +363,15 @@ def csv_add(path, rows):
 
 def main():
     lookback = int(os.environ.get("LOOKBACK_DAYS", "3"))
-    output = os.environ.get("OUTPUT", "excel")
+    output = os.environ.get("OUTPUT", "teams")
+    if not (output == "teams" or output.startswith(("xlsx:", "csv:"))):
+        sys.exit('OUTPUT must be "teams", "xlsx:<path>" or "csv:<path>"')
     names = [n.strip() for n in os.environ.get("MAILBOXES", "").split(",") if n.strip()]
     if not names:
         sys.exit("MAILBOXES is not set")
     need = [f"GMAIL_{n.upper()}_{k}" for n in names for k in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN")]
-    if not output.startswith("csv:"):
-        need += ["MS_TENANT_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET", "EXCEL_PATH"]
-        if not (os.environ.get("EXCEL_SITE") or os.environ.get("EXCEL_OWNER")):
-            need.append("EXCEL_SITE")
+    if output == "teams":
+        need.append("TEAMS_WEBHOOK_URL")
     missing = [k for k in need if not os.environ.get(k)]
     if missing:
         print(f"Not set up yet, nothing checked. Missing: {', '.join(missing)}")
@@ -386,20 +392,30 @@ def main():
     rows = [r for r in rows if r["Type"] == REAL]
     if skipped:
         print(f"left out (not real replies): {skipped}")
-    if output.startswith("csv:"):
+    rows.sort(key=lambda r: r["Received (Texas time)"])
+    if output == "teams":                           # GitHub: Teams alerts only
+        path = os.environ.get("SEEN_FILE", "state/seen.txt")
+        seen = seen_load(path)
+        new = [r for r in rows if hashed(r["Gmail message id"]) not in seen]
+        posted = teams_notify(new)
+        seen |= {hashed(r["Gmail message id"]) for r in posted}
+        seen_save(path, seen)
+        print(f"new replies: {len(new)}, posted to Teams: {len(posted)}")
+    elif output.startswith("xlsx:"):                # the marketing PC: the replies Excel only
+        path = output[5:]
+        new = [r for r in rows if r["Gmail message id"] not in xlsx_logged_ids(path)]
+        if new:
+            try:
+                xlsx_add(path, new)
+            except PermissionError:
+                sys.exit("the replies Excel is open in Excel: its new lines are added at the next check")
+        print(f"new lines added to the Excel: {len(new)}")
+    else:                                           # local test
         path = output[4:]
-        logged = csv_logged_ids(path)
-        new = [r for r in rows if r["Gmail message id"] not in logged]
+        new = [r for r in rows if r["Gmail message id"] not in csv_logged_ids(path)]
         if new:
-            csv_add(path, sorted(new, key=lambda r: r["Received (Texas time)"]))
-    else:
-        token = graph_token()
-        logged = excel_logged_ids(token)
-        new = [r for r in rows if r["Gmail message id"] not in logged]
-        if new:
-            excel_add(token, sorted(new, key=lambda r: r["Received (Texas time)"]))
-    print(f"new lines added: {len(new)}")
-    teams_notify(new)
+            csv_add(path, new)
+        print(f"new lines added: {len(new)}")
     if failed == len(names):
         sys.exit("no mailbox could be read")
 

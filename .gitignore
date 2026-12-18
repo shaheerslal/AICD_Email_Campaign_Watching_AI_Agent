@@ -4,3 +4,4 @@ connect_gmail.py
 *.xlsx
 .env
 __pycache__/
+run_local.py
