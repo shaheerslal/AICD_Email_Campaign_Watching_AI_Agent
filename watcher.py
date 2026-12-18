@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -98,9 +99,17 @@ def gmail_token(name):
 
 
 def gmail(token, path, **params):
+    """Gmail answers 403 or 429 when a mailbox is read too fast (e.g. the PC and GitHub at the same moment, seen
+    18 Dec 2026): wait and try again a few times before giving up on that mailbox."""
     q = ("?" + urllib.parse.urlencode(params, doseq=True)) if params else ""
-    return http("GET", f"https://gmail.googleapis.com/gmail/v1/users/me/{path}{q}",
-                headers={"Authorization": f"Bearer {token}"})
+    for wait in (2, 5, 10, 20, 0):
+        try:
+            return http("GET", f"https://gmail.googleapis.com/gmail/v1/users/me/{path}{q}",
+                        headers={"Authorization": f"Bearer {token}"})
+        except RuntimeError as e:
+            if not wait or not re.search(r"HTTP (403|429)", str(e)):
+                raise
+            time.sleep(wait)
 
 
 def header(msg, name):
