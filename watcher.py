@@ -361,6 +361,25 @@ def csv_add(path, rows):
         w.writerows(as_row(r) for r in rows)
 
 
+def run_summary(read_ok, lookback, total, skipped, new, posted):
+    """A small table on the GitHub run page (counts only), so the run history reads like a dashboard."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    now = dt.datetime.now(TEXAS).strftime("%a %d %b %Y, %H:%M")
+    boxes = ", ".join(f"{n}: {'read' if ok else 'COULD NOT BE READ'}" for n, ok in read_ok.items())
+    left = ", ".join(f"{v} {k.lower()}" for k, v in skipped.items()) or "none"
+    lines = [f"## Reply check, {now} Texas time", "", "| Step | Result |", "|---|---|",
+             f"| Campaign mailboxes checked (read-only) | {boxes} |",
+             f"| Replies to our campaign emails, last {lookback} days | {total} |",
+             f"| Left out (not real replies) | {left} |",
+             f"| New real replies | {new} |",
+             f"| Alerts posted to the Teams chat | {posted} |", "",
+             "Warm-up emails and other mail are ignored. Names, addresses and reply text are never shown here."]
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def main():
     lookback = int(os.environ.get("LOOKBACK_DAYS", "3"))
     output = os.environ.get("OUTPUT", "teams")
@@ -376,15 +395,18 @@ def main():
     if missing:
         print(f"Not set up yet, nothing checked. Missing: {', '.join(missing)}")
         return
-    rows, failed = [], 0
+    rows, failed, read_ok = [], 0, {}
     for n in names:
         try:
             got = replies_in(n, lookback)
             print(f"mailbox {n}: {len(got)} campaign replies in the last {lookback} days")
             rows += got
+            read_ok[n] = True
         except Exception as e:                      # one mailbox failing must not stop the others
             failed += 1
+            read_ok[n] = False
             print(f"mailbox {n}: could not be read ({e})")
+    total = len(rows)
     skipped = {}
     for r in rows:
         if r["Type"] != REAL:
@@ -401,6 +423,7 @@ def main():
         seen |= {hashed(r["Gmail message id"]) for r in posted}
         seen_save(path, seen)
         print(f"new replies: {len(new)}, posted to Teams: {len(posted)}")
+        run_summary(read_ok, lookback, total, skipped, len(new), len(posted))
     elif output.startswith("xlsx:"):                # the marketing PC: the replies Excel only
         path = output[5:]
         new = [r for r in rows if r["Gmail message id"] not in xlsx_logged_ids(path)]
